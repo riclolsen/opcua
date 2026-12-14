@@ -127,7 +127,7 @@ func New(opts ...Option) *Server {
 	s := &Server{
 		url:      url,
 		cfg:      cfg,
-		cb:       newChannelBroker(cfg.logger),
+		cb:       newChannelBroker(cfg.logger, offeredSecurityPoliciesOf(cfg.enabledSec)),
 		sb:       newSessionBroker(cfg.logger),
 		handlers: make(map[uint16]Handler),
 		reqRate:  secevent.NewCounter(cfg.sec.reqRate),
@@ -276,7 +276,7 @@ func (s *Server) Start(ctx context.Context) error {
 	s.setServerState(ua.ServerStateRunning)
 
 	if s.cb == nil {
-		s.cb = newChannelBroker(s.cfg.logger)
+		s.cb = newChannelBroker(s.cfg.logger, offeredSecurityPoliciesOf(s.cfg.enabledSec))
 	}
 	s.cb.configure = s.configureChannel
 

@@ -117,6 +117,11 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, chan
 	h, ok := s.handlers[typeID]
 	if refuse := s.auditRequest(sc, channelID, reqID, req); refuse != ua.StatusOK {
 		err = refuse
+	} else if s.discoveryOnlyChannel(sc) && !isDiscoveryService(typeID) {
+		// Refused below, with the status the switch on err turns into a
+		// ServiceFault.
+		err = ua.StatusBadSecurityModeInsufficient
+		s.auditResponse(sc, reqID, req, nil, err)
 	} else if ok {
 		resp, err = h(sc, req, reqID)
 		s.auditResponse(sc, reqID, req, resp, err)
@@ -148,6 +153,53 @@ func (s *Server) handleService(ctx context.Context, sc *uasc.SecureChannel, chan
 			s.cfg.logger.Warn("Error sending response: %s\n", err)
 		}
 	}
+}
+
+// discoveryOnlyChannel reports whether sc is a None channel the server does
+// not offer as one of its endpoints. A client may always open such a channel
+// to run the discovery services, because OPC 10000-4 v1.05 §5.5.4.1
+// (GetEndpoints), §5.5.3.1 (FindServersOnNetwork) and §5.5.2.1 (FindServers)
+// all say:
+//
+//	"This Service shall not require message security but it may require
+//	 transport layer security."
+//
+// On it the server answers the discovery services only; every other service
+// is refused with Bad_SecurityModeInsufficient, which OPC 10000-4 §7.38.2
+// defines exactly for that case:
+//
+//	"Bad_SecurityModeInsufficient The SecurityPolicy and/or
+//	 MessageSecurityMode do not match the Server requirements to complete
+//	 the operation."
+//
+// A server that offers the None pair on an endpoint serves everything on a
+// None channel, and a server without any security enabled does too.
+func (s *Server) discoveryOnlyChannel(sc *uasc.SecureChannel) bool {
+	if len(s.cfg.enabledSec) == 0 {
+		return false
+	}
+	if sc.HasMessageSecurity() {
+		return false
+	}
+	for _, sec := range s.cfg.enabledSec {
+		if sec.secPolicy == ua.SecurityPolicyURINone && sec.secMode == ua.MessageSecurityModeNone {
+			return false
+		}
+	}
+	return true
+}
+
+// isDiscoveryService reports whether typeID is one of the discovery services
+// a client may run without message security (OPC 10000-4 §5.5.2 FindServers,
+// §5.5.3 FindServersOnNetwork, §5.5.4 GetEndpoints).
+func isDiscoveryService(typeID uint16) bool {
+	switch typeID {
+	case id.FindServersRequest_Encoding_DefaultBinary,
+		id.FindServersOnNetworkRequest_Encoding_DefaultBinary,
+		id.GetEndpointsRequest_Encoding_DefaultBinary:
+		return true
+	}
+	return false
 }
 
 func responseHeader(reqID uint32, statusCode ua.StatusCode) *ua.ResponseHeader {
