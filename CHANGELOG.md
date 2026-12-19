@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* ua: decode and encode an ExtensionObject with an XML body as the raw
+  XmlElement, whose length prefix is the ExtensionObject's Length
+  (OPC 10000-6 §5.2.2.15). The XML was read with a second length prefix, so a
+  message carrying one (as the OPC Foundation .NET Sample Server's Variant
+  arrays do) failed with `unexpected EOF` and the client reconnected in a loop
 * secevent: report security events (connections, rejected certificates,
   malformed and oversized messages, sequence errors, unknown nodes and
   services, type mismatches, writes, method calls, floods, connection

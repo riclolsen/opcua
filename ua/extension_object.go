@@ -93,10 +93,12 @@ func (e *ExtensionObject) decode(b []byte, depth int) (int, error) {
 		return buf.Pos(), buf.Error()
 	}
 
+	// An XML body is the UTF-8 XmlElement itself: the Length above is its
+	// length prefix (OPC 10000-6 §5.2.2.15), so it has no second one.
 	if e.EncodingMask == ExtensionObjectXML {
-		e.Value = new(XMLElement)
-		body.ReadStruct(e.Value)
-		return buf.Pos(), body.Error()
+		x := XMLElement(body.Bytes())
+		e.Value = &x
+		return buf.Pos(), buf.Error()
 	}
 
 	typeID := e.TypeID.NodeID
@@ -125,7 +127,12 @@ func (e *ExtensionObject) Encode() ([]byte, error) {
 	}
 
 	body := NewBuffer(nil)
-	if e.Value == nil && e.body != "" {
+	if x, ok := e.Value.(*XMLElement); ok && e.EncodingMask == ExtensionObjectXML {
+		// The Length is the XmlElement's own length prefix (see decode).
+		if x != nil {
+			body.Write([]byte(*x))
+		}
+	} else if e.Value == nil && e.body != "" {
 		// Write the undecoded body back unchanged.
 		body.Write([]byte(e.body))
 	} else {
