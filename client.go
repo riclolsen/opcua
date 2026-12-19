@@ -427,6 +427,15 @@ func (c *Client) monitor(ctx context.Context) {
 				activeSubs      int                 // number of active subscriptions to resume/recreate
 			)
 
+			waitReconnectInterval := func() bool {
+				select {
+				case <-ctx.Done():
+					return false
+				case <-time.After(c.cfg.sechan.ReconnectInterval):
+					return true
+				}
+			}
+
 			for action != none {
 
 				select {
@@ -516,6 +525,9 @@ func (c *Client) monitor(ctx context.Context) {
 						if err := c.UpdateNamespaces(ctx); err != nil {
 							dlog.Printf("updating namespaces failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Printf("namespaces updated")
@@ -544,11 +556,17 @@ func (c *Client) monitor(ctx context.Context) {
 						if err != nil {
 							dlog.Printf("recreate session failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						if err := c.ActivateSession(ctx, s); err != nil {
 							dlog.Printf("reactivate session failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Print("session recreated")
@@ -558,6 +576,9 @@ func (c *Client) monitor(ctx context.Context) {
 						if err := c.UpdateNamespaces(ctx); err != nil {
 							dlog.Printf("updating namespaces failed: %v", err)
 							action = createSecureChannel
+							if !waitReconnectInterval() {
+								return
+							}
 							continue
 						}
 						dlog.Printf("namespaces updated")
@@ -641,6 +662,21 @@ func (c *Client) monitor(ctx context.Context) {
 			// clear sechan errors from reconnection
 			for len(c.sechanErr) > 0 {
 				<-c.sechanErr
+			}
+
+			// The drain can also drop the io.EOF of the channel the
+			// reconnect just opened, for example when a send cut a message
+			// off and closed it. Report it again, so the client does not
+			// stay Connected on a closed channel.
+			if sc := c.SecureChannel(); sc != nil {
+				select {
+				case <-sc.Disconnected():
+					select {
+					case c.sechanErr <- io.EOF:
+					default:
+					}
+				default:
+				}
 			}
 
 			switch {
@@ -739,8 +775,14 @@ func (c *Client) State() ConnState {
 	return c.atomicState.Load().(ConnState)
 }
 
+// setState reports s only when it differs from the current state, since
+// StateChangedFunc and StateChangedCh receive state changes. Swap makes
+// the store and the comparison one step, so two goroutines setting the
+// same state report it once.
 func (c *Client) setState(ctx context.Context, s ConnState) {
-	c.atomicState.Store(s)
+	if old, ok := c.atomicState.Swap(s).(ConnState); ok && old == s {
+		return
+	}
 	if c.stateCh != nil {
 		select {
 		case <-ctx.Done():
@@ -1185,23 +1227,26 @@ func (c *Client) Read(ctx context.Context, req *ua.ReadRequest) (*ua.ReadRespons
 			return err
 		}
 
-		// If the client cannot decode an extension object then its
-		// value will be nil. However, since the EO was known to the
-		// server the StatusCode for that data value will be OK. We
-		// therefore check for extension objects with nil values and set
-		// the status code to StatusBadDataTypeIDUnknown.
-		for _, dv := range res.Results {
-			if dv.Value == nil {
-				continue
-			}
-			val := dv.Value.Value()
-			if eo, ok := val.(*ua.ExtensionObject); ok && eo.Value == nil {
-				dv.Status = ua.StatusBadDataTypeIDUnknown
-			}
-		}
+		updateReadResponseStatus(res)
 		return nil
 	})
 	return res, err
+}
+
+// updateReadResponseStatus sets StatusBadDataTypeIDUnknown on an extension
+// object that the client could not decode: the server sent it with its own
+// status, since it knows the type. When the body of an unregistered type was
+// kept, the server's status stays, and the caller can decode Body() itself.
+func updateReadResponseStatus(res *ua.ReadResponse) {
+	for _, dv := range res.Results {
+		if dv.Value == nil {
+			continue
+		}
+		val := dv.Value.Value()
+		if eo, ok := val.(*ua.ExtensionObject); ok && eo.Value == nil && eo.Body() == nil {
+			dv.Status = ua.StatusBadDataTypeIDUnknown
+		}
+	}
 }
 
 // Write executes a synchronous write request.

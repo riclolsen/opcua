@@ -205,6 +205,42 @@ func (l *Listener) Accept(ctx context.Context) (*Conn, error) {
 	}
 }
 
+// AcceptTCP waits for the next TCP connection and returns it without running
+// the UACP handshake; Handshake completes it. It is the low-level alternative
+// to Accept, for a caller that runs its own accept loop: it skips admission
+// control (WithAllowedPeers, rate and connection limits). Do not use it on a
+// listener whose Accept was called. An error that wraps net.ErrClosed means
+// the listener was closed.
+func (l *Listener) AcceptTCP() (*net.TCPConn, error) {
+	return l.l.AcceptTCP()
+}
+
+// Handshake runs the server side of the UACP handshake on c, which AcceptTCP
+// returned, and returns the established connection. A timeout greater than
+// zero bounds the handshake. c is closed when the handshake fails.
+func (l *Listener) Handshake(c *net.TCPConn, timeout time.Duration) (*Conn, error) {
+	conn := &Conn{TCPConn: c, id: nextid(), ack: l.ack, events: l.cfg.events}
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	if err := c.SetDeadline(deadline); err != nil {
+		c.Close()
+		return nil, err
+	}
+	if err := conn.srvhandshake(l.endpoint, deadline); err != nil {
+		conn.Emit(secevent.Event{Kind: secevent.HandshakeFailed, Severity: secevent.Warning, Err: err})
+		conn.Close()
+		return nil, err
+	}
+	// conn, not c: a ReverseHello replaces the socket.
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
 // Close closes the Listener. Connections still in the handshake are closed
 // when their handshake ends;
 // connections already returned by Accept are not.
