@@ -4,6 +4,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/gopcua/opcua/id"
@@ -65,6 +66,9 @@ func DataValueFromValue(val any) *ua.DataValue {
 }
 
 type Node struct {
+	// mu guards attr and val, which the application changes (SetAttribute)
+	// while client requests and monitored items read them.
+	mu   sync.RWMutex
 	id   *ua.NodeID
 	attr Attributes
 	refs References
@@ -74,7 +78,7 @@ type Node struct {
 }
 
 func NewNode(id *ua.NodeID, attr Attributes, refs References, val ValueFunc) *Node {
-	n := &Node{id, attr, refs, val, nil}
+	n := &Node{id: id, attr: attr, refs: refs, val: val}
 	n.sanitize()
 	return n
 }
@@ -136,6 +140,37 @@ func NewVariableNode(nodeID *ua.NodeID, name string, value any) *Node {
 	return n
 }
 
+// attribute returns a stored attribute, nil when the node does not have it.
+func (n *Node) attribute(id ua.AttributeID) *ua.DataValue {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.attr[id]
+}
+
+func (n *Node) store(id ua.AttributeID, val *ua.DataValue) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.attr == nil {
+		n.attr = Attributes{}
+	}
+	n.attr[id] = val
+}
+
+// valueFunc returns the value callback, which is called without the lock: it
+// may use the node itself.
+func (n *Node) valueFunc() ValueFunc {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.val
+}
+
+// clone copies a node, sharing the attribute values but not the containers.
+func (n *Node) clone() *Node {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return &Node{id: n.id, attr: maps.Clone(n.attr), refs: slices.Clone(n.refs), val: n.val}
+}
+
 func (n *Node) sanitize() {
 	if n.attr == nil {
 		n.attr = Attributes{}
@@ -162,31 +197,26 @@ func (n *Node) ID() *ua.NodeID {
 }
 
 func (n *Node) Value() *ua.DataValue {
-	if n.val == nil {
+	val := n.valueFunc()
+	if val == nil {
 		return nil
 	}
-	return n.val()
+	return val()
 }
 
 func (n *Node) Attribute(id ua.AttributeID) (*AttrValue, error) {
-	switch {
-	case id == ua.AttributeIDValue:
-		if n.val != nil {
-			val := n.val()
-			if val == nil {
-				return nil, ua.StatusBadAttributeIDInvalid
+	if id == ua.AttributeIDValue {
+		if f := n.valueFunc(); f != nil {
+			if val := f(); val != nil {
+				return NewAttrValue(val), nil
 			}
-			return NewAttrValue(val), nil
-		}
-		return nil, ua.StatusBadAttributeIDInvalid
-	case n.attr == nil:
-		return nil, ua.StatusBadAttributeIDInvalid
-	default:
-		if v := n.attr[id]; v != nil {
-			return NewAttrValue(v), nil
 		}
 		return nil, ua.StatusBadAttributeIDInvalid
 	}
+	if v := n.attribute(id); v != nil {
+		return NewAttrValue(v), nil
+	}
+	return nil, ua.StatusBadAttributeIDInvalid
 }
 
 func (n *Node) SetAttribute(id ua.AttributeID, val *ua.DataValue) error {
@@ -196,18 +226,20 @@ func (n *Node) SetAttribute(id ua.AttributeID, val *ua.DataValue) error {
 
 		// TODO: probably need to do some type checking here.
 		// And some permissions tests
+		n.mu.Lock()
 		n.val = func() *ua.DataValue {
 			return val
 		}
+		n.mu.Unlock()
 	default:
-		n.attr[id] = val
+		n.store(id, val)
 	}
 
 	return nil
 }
 
 func (n *Node) BrowseName() *ua.QualifiedName {
-	v := n.attr[ua.AttributeIDBrowseName]
+	v := n.attribute(ua.AttributeIDBrowseName)
 	if v == nil || v.Value.Value() == nil {
 		return &ua.QualifiedName{}
 	}
@@ -215,27 +247,28 @@ func (n *Node) BrowseName() *ua.QualifiedName {
 }
 
 func (n *Node) SetBrowseName(s string) {
-	n.attr[ua.AttributeIDBrowseName] = DataValueFromValue(&ua.QualifiedName{Name: s})
+	n.store(ua.AttributeIDBrowseName, DataValueFromValue(&ua.QualifiedName{Name: s}))
 }
 
 func (n *Node) DisplayName() *ua.LocalizedText {
-	v := n.attr[ua.AttributeIDDisplayName]
+	v := n.attribute(ua.AttributeIDDisplayName)
 	if v == nil || v.Value.Value() == nil {
 		return &ua.LocalizedText{}
 	}
-	val := v.Value.Value().(*ua.LocalizedText)
+	// a copy: updating the mask in place raced with other readers
+	val := *v.Value.Value().(*ua.LocalizedText)
 	val.UpdateMask()
-	return val
+	return &val
 }
 
 func (n *Node) SetDisplayName(text, locale string) {
 	lt := &ua.LocalizedText{Text: text, Locale: locale}
 	lt.UpdateMask()
-	n.attr[ua.AttributeIDDisplayName] = DataValueFromValue(lt)
+	n.store(ua.AttributeIDDisplayName, DataValueFromValue(lt))
 }
 
 func (n *Node) Description() *ua.LocalizedText {
-	v := n.attr[ua.AttributeIDDescription]
+	v := n.attribute(ua.AttributeIDDescription)
 	if v == nil || v.Value.Value() == nil {
 		return &ua.LocalizedText{}
 	}
@@ -243,7 +276,7 @@ func (n *Node) Description() *ua.LocalizedText {
 }
 
 func (n *Node) SetDescription(text, locale string) {
-	n.attr[ua.AttributeIDDescription] = DataValueFromValue(&ua.LocalizedText{Text: text, Locale: locale})
+	n.store(ua.AttributeIDDescription, DataValueFromValue(&ua.LocalizedText{Text: text, Locale: locale}))
 }
 
 func (n *Node) DataType() *ua.ExpandedNodeID {
@@ -251,7 +284,7 @@ func (n *Node) DataType() *ua.ExpandedNodeID {
 		log.Printf("n was nil!")
 		return ua.NewTwoByteExpandedNodeID(0)
 	}
-	v := n.attr[ua.AttributeIDDataType]
+	v := n.attribute(ua.AttributeIDDataType)
 	if v == nil || v.Value.Value() == nil {
 		// if we have a type definition, return that?
 		for i := range n.refs {
@@ -282,11 +315,11 @@ func (n *Node) DataType() *ua.ExpandedNodeID {
 }
 
 func (n *Node) SetNodeClass(nc ua.NodeClass) {
-	n.attr[ua.AttributeIDNodeClass] = DataValueFromValue(uint32(nc))
+	n.store(ua.AttributeIDNodeClass, DataValueFromValue(uint32(nc)))
 }
 
 func (n *Node) NodeClass() ua.NodeClass {
-	v := n.attr[ua.AttributeIDNodeClass]
+	v := n.attribute(ua.AttributeIDNodeClass)
 	if v == nil || v.Value.Value() == nil {
 		return ua.NodeClassObject
 	}
@@ -303,11 +336,7 @@ func (n *Node) NodeClass() ua.NodeClass {
 }
 
 func (n *Node) AddObject(o *Node) *Node {
-	nn := &Node{
-		id:   o.id,
-		attr: maps.Clone(o.attr),
-		refs: slices.Clone(o.refs),
-	}
+	nn := o.clone()
 	if n.attr == nil {
 		n.attr = Attributes{}
 	}
@@ -317,12 +346,7 @@ func (n *Node) AddObject(o *Node) *Node {
 }
 
 func (n *Node) AddVariable(o *Node) *Node {
-	nn := &Node{
-		id:   o.id,
-		attr: maps.Clone(o.attr),
-		refs: slices.Clone(o.refs),
-		val:  o.val,
-	}
+	nn := o.clone()
 	if n.attr == nil {
 		n.attr = Attributes{}
 	}
@@ -361,7 +385,7 @@ func (n *Node) AddRef(o *Node, rt RefType, forward bool) {
 // I'm not sure what the best way to implement "user" specific access levels
 // is presently.  Will need functioning user authentication first, and then a way to
 // pass it into the nodes user access attribute so it can be checked properly.
-func (n Node) Access(flag ua.AccessLevelType) bool {
+func (n *Node) Access(flag ua.AccessLevelType) bool {
 
 	access, err := n.Attribute(ua.AttributeIDUserAccessLevel)
 	if err == nil { // if we have a user access level, we need to check it.

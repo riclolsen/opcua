@@ -310,7 +310,7 @@ func valueMatchesDataType(n *Node, val *ua.DataValue) bool {
 	if val == nil || val.Value == nil || val.Value.Type() == 0 {
 		return true
 	}
-	dv := n.attr[ua.AttributeIDDataType]
+	dv := n.attribute(ua.AttributeIDDataType)
 	if dv == nil || dv.Value == nil {
 		return true
 	}
